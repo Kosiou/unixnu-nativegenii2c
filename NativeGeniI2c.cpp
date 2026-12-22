@@ -218,6 +218,10 @@ static int gpioTransaction(NativeGeniI2c *bus, uint8_t address,
     const uint8_t *tx, size_t txCount, uint8_t *rx, size_t rxCount)
 {
     int result = gpioStart(bus);
+    // A busy line or a stretched clock can prevent the initial START.
+    // In that case both lines are still released and we do not own a
+    // transaction. Generating a STOP could disturb the current owner.
+    bool started = !result;
     if (!result && txCount) {
         result = gpioWriteByte(bus, address << 1);
         for (size_t index = 0; !result && index < txCount; ++index) {
@@ -235,7 +239,7 @@ static int gpioTransaction(NativeGeniI2c *bus, uint8_t address,
             result = gpioReadByte(bus, &rx[index], index + 1 == rxCount);
         }
     }
-    if (result != -35) {
+    if (started && result != -35) {
         int stopped = gpioStop(bus);
         if (!result) {
             result = stopped;
