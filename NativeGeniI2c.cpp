@@ -484,25 +484,53 @@ static int prepare(NativeGeniI2c *bus)
 }
 } // namespace
 
-extern "C" int native_geni_i2c_start(const NativeGeniI2cConfig *config, NativeGeniI2c **out)
+static int startBus(const NativeGeniI2cConfig *config, NativeGeniI2c **out, bool pinsOnly)
 {
-    if (!config || !out || config->engineSize < 0x1000 || config->wrapperSize < 8 ||
-        config->sourceHz != 19200000 || !config->timeoutUs) {
+    if (!out) {
         return -22;
     }
     *out = nullptr;
+    if (!config || !config->timeoutUs) {
+        return -22;
+    }
+    if (pinsOnly) {
+        if (config->engine || config->engineSize || config->wrapper || config->wrapperSize ||
+            config->sourceHz || config->busHz != 100000 || !config->gpioPrepare ||
+            !config->gpioDriveLow || !config->gpioRead) {
+            return -22;
+        }
+    } else if (config->engineSize < 0x1000 || config->wrapperSize < 8 ||
+               config->sourceHz != 19200000) {
+        return -22;
+    }
     NativeGeniI2c *bus = static_cast<NativeGeniI2c *>(IOMallocZero(sizeof(NativeGeniI2c)));
     if (!bus) {
         return -12;
     }
     bus->config = *config;
     bus->lock = IOLockAlloc();
-    bus->engineMap = map(config->engine, config->engineSize);
-    bus->wrapperMap = map(config->wrapper, config->wrapperSize);
     int result = -12;
-    if (bus->lock && bus->engineMap && bus->wrapperMap) {
-        bus->base = bus->engineMap->getVirtualAddress();
-        result = prepare(bus);
+    if (bus->lock && pinsOnly) {
+        result = config->gpioPrepare(config->gpioContext);
+        if (!result) {
+            drive(bus, 0, false);
+            drive(bus, 1, false);
+            IODelay(5);
+            // A first owner must find an idle bus. Do not attempt to
+            // finish an unknown transaction or force the clock line.
+            for (unsigned line = 0; line < 2 && !result; ++line) {
+                int value = level(bus, line);
+                result = value < 0 ? value : (value == 1 ? 0 : -16);
+            }
+            bus->gpio = !result;
+        }
+    } else if (bus->lock) {
+        bus->engineMap = map(config->engine, config->engineSize);
+        bus->wrapperMap = map(config->wrapper, config->wrapperSize);
+        if (bus->engineMap && bus->wrapperMap) {
+            bus->base = bus->engineMap->getVirtualAddress();
+            result = prepare(bus);
+        }
     }
     if (result) {
         OSSafeReleaseNULL(bus->engineMap);
@@ -515,6 +543,16 @@ extern "C" int native_geni_i2c_start(const NativeGeniI2cConfig *config, NativeGe
     }
     *out = bus;
     return 0;
+}
+
+extern "C" int native_geni_i2c_start(const NativeGeniI2cConfig *config, NativeGeniI2c **out)
+{
+    return startBus(config, out, false);
+}
+
+extern "C" int native_geni_i2c_start_gpio(const NativeGeniI2cConfig *config, NativeGeniI2c **out)
+{
+    return startBus(config, out, true);
 }
 
 extern "C" int native_geni_i2c_write(NativeGeniI2c *bus, uint8_t address, const void *bytes, size_t count)

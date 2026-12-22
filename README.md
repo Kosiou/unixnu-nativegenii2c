@@ -19,7 +19,15 @@ START, repeated START, ACK/NACK, STOP, clock stretching and initial bus recovery
 at a maximum 100 kHz. The board callback changes mux only after ensuring it owns
 both pins. A board without those callbacks receives an unsupported result.
 
-One `NativeGeniI2c` object owns a boot-lifetime mapping and transaction lock.
+For an unclocked engine, `native_geni_i2c_start_gpio` selects the GPIO host
+explicitly. The board owns both pins and supplies all three callbacks, zero
+register ranges, zero source clock and a 100 kHz bus limit. Initialization
+releases both lines and requires both to read high. It never maps the engine
+or wrapper, pulses a busy bus or issues an I2C command. The board restores
+its mux if setup fails. The normal GENI initialization and its fallback
+continue to use `native_geni_i2c_start`.
+
+One `NativeGeniI2c` object owns its transaction lock and any boot-lifetime mappings.
 Callers must invoke it from thread context. The SM-T733 display board uses this
 interface to program MAX77816 on SE10 after enabling its boost supply.
 

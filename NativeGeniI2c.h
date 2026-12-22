@@ -27,6 +27,11 @@ struct NativeGeniI2cConfig {
 };
 
 int native_geni_i2c_start(const struct NativeGeniI2cConfig *config, struct NativeGeniI2c **out);
+/* Explicit GPIO host for a board that owns both lines but has no clocked
+ * GENI engine. Set both register ranges and sourceHz to zero, busHz to
+ * 100000. On failure the caller restores the pin mux. No recovery clocks
+ * or START are emitted during initialization. */
+int native_geni_i2c_start_gpio(const struct NativeGeniI2cConfig *config, struct NativeGeniI2c **out);
 int native_geni_i2c_write(struct NativeGeniI2c *bus, uint8_t address, const void *bytes, size_t count);
 
 /* A nonempty write precedes the read with a repeated START. With txCount zero,
