@@ -21,7 +21,8 @@ both pins. A board without those callbacks receives an unsupported result.
 
 For an unclocked engine, `native_geni_i2c_start_gpio` selects the GPIO host
 explicitly. The board owns both pins and supplies all three callbacks, zero
-register ranges, zero source clock and a 100 kHz bus limit. Initialization
+register ranges, zero source clock and a 50 or 100 kHz bus limit. The GPIO host
+uses a 10 or 5 microsecond half-period respectively. Initialization
 releases both lines and requires both to read high. It never maps the engine
 or wrapper, pulses a busy bus or issues an I2C command. The board restores
 its mux if setup fails. The normal GENI initialization and its fallback

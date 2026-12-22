@@ -20,7 +20,7 @@ struct NativeGeniI2c {
     uintptr_t base;
     IOLock *lock;
     uint32_t firmware, interfaceDisable, wrapperVersion;
-    unsigned txDepth, rxDepth;
+    unsigned txDepth, rxDepth, gpioHalfPeriodUs;
     uint32_t transactions, errors, lastIrq, lastStatus;
     bool offline;
     bool gpio;
@@ -128,7 +128,7 @@ static int releaseClock(NativeGeniI2c *bus)
             return value;
         }
         if (value) {
-            IODelay(5);
+            IODelay(bus->gpioHalfPeriodUs);
             return 0;
         }
         IODelay(2);
@@ -140,10 +140,10 @@ static int gpioStop(NativeGeniI2c *bus)
 {
     drive(bus, 1, true);
     drive(bus, 0, true);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     int result = releaseClock(bus);
     drive(bus, 0, false);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     if (!result) {
         const int sda = level(bus, 0), scl = level(bus, 1);
         if (sda < 0 || scl < 0) {
@@ -159,7 +159,7 @@ static int gpioStop(NativeGeniI2c *bus)
 static int gpioStart(NativeGeniI2c *bus)
 {
     drive(bus, 0, false);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     int result = releaseClock(bus);
     if (result) {
         return result;
@@ -169,9 +169,9 @@ static int gpioStart(NativeGeniI2c *bus)
         return sda < 0 ? sda : -16;
     }
     drive(bus, 0, true);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     drive(bus, 1, true);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     return 0;
 }
 
@@ -192,7 +192,7 @@ static int gpioWriteByte(NativeGeniI2c *bus, uint8_t byte, bool &owned)
 {
     for (unsigned bit = 0; bit < 8; ++bit) {
         drive(bus, 0, (byte & 0x80) == 0);
-        IODelay(5);
+        IODelay(bus->gpioHalfPeriodUs);
         int result = releaseClock(bus);
         if (result) {
             return result;
@@ -207,11 +207,11 @@ static int gpioWriteByte(NativeGeniI2c *bus, uint8_t byte, bool &owned)
         byte <<= 1;
     }
     drive(bus, 0, false);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     int result = releaseClock(bus);
     int ack = result ? -1 : level(bus, 0);
     drive(bus, 1, true);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     if (result || ack < 0) {
         return result ? result : ack;
     }
@@ -223,7 +223,7 @@ static int gpioReadByte(NativeGeniI2c *bus, uint8_t *byte, bool last, bool &owne
     uint8_t value = 0;
     drive(bus, 0, false);
     for (unsigned bit = 0; bit < 8; ++bit) {
-        IODelay(5);
+        IODelay(bus->gpioHalfPeriodUs);
         int result = releaseClock(bus);
         if (result) {
             return result;
@@ -236,7 +236,7 @@ static int gpioReadByte(NativeGeniI2c *bus, uint8_t *byte, bool last, bool &owne
         drive(bus, 1, true);
     }
     drive(bus, 0, !last);
-    IODelay(5);
+    IODelay(bus->gpioHalfPeriodUs);
     int result = releaseClock(bus);
     if (!result && last) {
         result = checkReleasedBit(bus, owned);
@@ -315,7 +315,7 @@ static int prepareGpio(NativeGeniI2c *bus)
             break;
         }
         drive(bus, 1, true);
-        IODelay(5);
+        IODelay(bus->gpioHalfPeriodUs);
         result = releaseClock(bus);
     }
     if (!result) {
@@ -572,7 +572,8 @@ static int startBus(const NativeGeniI2cConfig *config, NativeGeniI2c **out, bool
     }
     if (pinsOnly) {
         if (config->engine || config->engineSize || config->wrapper || config->wrapperSize ||
-            config->sourceHz || config->busHz != 100000 || !config->gpioPrepare ||
+            config->sourceHz || (config->busHz != 50000 && config->busHz != 100000) ||
+            !config->gpioPrepare ||
             !config->gpioDriveLow || !config->gpioRead) {
             return -22;
         }
@@ -585,6 +586,9 @@ static int startBus(const NativeGeniI2cConfig *config, NativeGeniI2c **out, bool
         return -12;
     }
     bus->config = *config;
+    // The explicit GPIO host may select 50 kHz. The GENI fallback keeps
+    // the 100 kHz limit independent of its requested hardware FIFO rate.
+    bus->gpioHalfPeriodUs = pinsOnly && config->busHz == 50000 ? 10 : 5;
     bus->lock = IOLockAlloc();
     int result = -12;
     if (bus->lock && pinsOnly) {
@@ -592,7 +596,7 @@ static int startBus(const NativeGeniI2cConfig *config, NativeGeniI2c **out, bool
         if (!result) {
             drive(bus, 0, false);
             drive(bus, 1, false);
-            IODelay(5);
+            IODelay(bus->gpioHalfPeriodUs);
             // A first owner must find an idle bus. Do not attempt to
             // finish an unknown transaction or force the clock line.
             for (unsigned line = 0; line < 2 && !result; ++line) {
@@ -681,6 +685,7 @@ extern "C" void native_geni_i2c_dump(NativeGeniI2c *bus)
     const bool offline = bus->offline;
     IOLockUnlock(bus->lock);
     printf("NativeGeniI2c: engine=%llx gpio=%u bus-hz=%u transactions=%u errors=%u irq=%x status=%x offline=%u\n",
-        bus->config.engine, bus->gpio, bus->gpio ? 100000 : bus->config.busHz, transactions, errors,
+        bus->config.engine, bus->gpio, bus->gpio ? 500000u / bus->gpioHalfPeriodUs : bus->config.busHz,
+        transactions, errors,
         irq, status, offline);
 }
