@@ -31,4 +31,18 @@ One `NativeGeniI2c` object owns its transaction lock and any boot-lifetime mappi
 Callers must invoke it from thread context. The SM-T733 display board uses this
 interface to program MAX77816 on SE10 after enabling its boost supply.
 
+The FIFO path checks the number of words against the command length and
+limits the final word to four bytes. A premature write completion cannot
+feed the next command. A failed command is reusable only after a fresh
+cancel or abort completion, idle status and empty FIFOs. Otherwise the
+bus stays offline until the next boot.
+
+On GPIO, invalid pin samples are I/O failures. Only an observed high ACK
+bit yields an address or data NACK. A failed repeated START or lost
+arbitration leaves both pins released. An unsuccessful STOP supersedes
+the transfer result and the error record includes both. No transaction
+is retried by the controller. `native_geni_i2c_dump` uses a try-lock to
+sample the cached result without a new transfer or register access. The
+transaction counter counts FIFO command phases or whole GPIO transfers.
+
 License: BSD-2-Clause-Patent. Source references are listed in NOTICE.

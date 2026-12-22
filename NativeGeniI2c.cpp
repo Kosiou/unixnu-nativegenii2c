@@ -79,6 +79,9 @@ enum : uint32_t {
     kRxWatermarkIrq = 1u << 26,
     kRxLastIrq = 1u << 27,
     kTxWatermarkIrq = 1u << 30,
+    kRxWords = 0x1ffffffu,
+    kTxWords = 0xfffffffu,
+    kRxLast = 1u << 31,
     kErrors = kOverrun | kIllegal | kFailure | kNack | kBusProtocol | kArbitrationLost | kFifoErrors,
 };
 
@@ -109,7 +112,10 @@ static void drive(NativeGeniI2c *bus, unsigned line, bool low)
 
 static int level(NativeGeniI2c *bus, unsigned line)
 {
-    return bus->config.gpioRead(bus->config.gpioContext, line);
+    const int value = bus->config.gpioRead(bus->config.gpioContext, line);
+    // Only a sampled high during the ACK cycle is a NACK. A callback
+    // failure must not cause the caller to retry a device address.
+    return value == 0 || value == 1 ? value : -5;
 }
 
 static int releaseClock(NativeGeniI2c *bus)
@@ -138,8 +144,14 @@ static int gpioStop(NativeGeniI2c *bus)
     int result = releaseClock(bus);
     drive(bus, 0, false);
     IODelay(5);
-    if (!result && level(bus, 0) != 1) {
-        result = -16;
+    if (!result) {
+        const int sda = level(bus, 0), scl = level(bus, 1);
+        if (sda < 0 || scl < 0) {
+            return -5;
+        }
+        if (!sda || !scl) {
+            return -16;
+        }
     }
     return result;
 }
@@ -152,8 +164,9 @@ static int gpioStart(NativeGeniI2c *bus)
     if (result) {
         return result;
     }
-    if (level(bus, 0) != 1) {
-        return -16;
+    const int sda = level(bus, 0);
+    if (sda != 1) {
+        return sda < 0 ? sda : -16;
     }
     drive(bus, 0, true);
     IODelay(5);
@@ -162,7 +175,20 @@ static int gpioStart(NativeGeniI2c *bus)
     return 0;
 }
 
-static int gpioWriteByte(NativeGeniI2c *bus, uint8_t byte)
+// A released one must stay high during SCL high, including a receiver's
+// final NACK. Both lines are inputs at this point. Leave them released
+// when arbitration is lost or ownership cannot be established.
+static int checkReleasedBit(NativeGeniI2c *bus, bool &owned)
+{
+    const int sda = level(bus, 0);
+    if (sda == 1) {
+        return 0;
+    }
+    owned = false;
+    return sda < 0 ? sda : -35;
+}
+
+static int gpioWriteByte(NativeGeniI2c *bus, uint8_t byte, bool &owned)
 {
     for (unsigned bit = 0; bit < 8; ++bit) {
         drive(bus, 0, (byte & 0x80) == 0);
@@ -171,10 +197,11 @@ static int gpioWriteByte(NativeGeniI2c *bus, uint8_t byte)
         if (result) {
             return result;
         }
-        if ((byte & 0x80) && level(bus, 0) != 1) {
-            drive(bus, 0, false);
-            drive(bus, 1, false);
-            return -35;
+        if (byte & 0x80) {
+            result = checkReleasedBit(bus, owned);
+            if (result) {
+                return result;
+            }
         }
         drive(bus, 1, true);
         byte <<= 1;
@@ -185,10 +212,13 @@ static int gpioWriteByte(NativeGeniI2c *bus, uint8_t byte)
     int ack = result ? -1 : level(bus, 0);
     drive(bus, 1, true);
     IODelay(5);
-    return result ? result : (ack == 0 ? 0 : -6);
+    if (result || ack < 0) {
+        return result ? result : ack;
+    }
+    return ack ? -6 : 0;
 }
 
-static int gpioReadByte(NativeGeniI2c *bus, uint8_t *byte, bool last)
+static int gpioReadByte(NativeGeniI2c *bus, uint8_t *byte, bool last, bool &owned)
 {
     uint8_t value = 0;
     drive(bus, 0, false);
@@ -208,9 +238,17 @@ static int gpioReadByte(NativeGeniI2c *bus, uint8_t *byte, bool last)
     drive(bus, 0, !last);
     IODelay(5);
     int result = releaseClock(bus);
+    if (!result && last) {
+        result = checkReleasedBit(bus, owned);
+        if (result) {
+            return result;
+        }
+    }
     drive(bus, 1, true);
     drive(bus, 0, false);
-    *byte = value;
+    if (!result) {
+        *byte = value;
+    }
     return result;
 }
 
@@ -218,30 +256,32 @@ static int gpioTransaction(NativeGeniI2c *bus, uint8_t address,
     const uint8_t *tx, size_t txCount, uint8_t *rx, size_t rxCount)
 {
     int result = gpioStart(bus);
-    // A busy line or a stretched clock can prevent the initial START.
+    // A busy line or a stretched clock can prevent either START.
     // In that case both lines are still released and we do not own a
     // transaction. Generating a STOP could disturb the current owner.
-    bool started = !result;
+    bool owned = !result;
     if (!result && txCount) {
-        result = gpioWriteByte(bus, address << 1);
+        result = gpioWriteByte(bus, address << 1, owned);
         for (size_t index = 0; !result && index < txCount; ++index) {
-            result = gpioWriteByte(bus, tx[index]);
+            result = gpioWriteByte(bus, tx[index], owned);
         }
     }
     if (!result && rxCount) {
         if (txCount) {
             result = gpioStart(bus);
+            owned = !result;
         }
         if (!result) {
-            result = gpioWriteByte(bus, (address << 1) | 1);
+            result = gpioWriteByte(bus, (address << 1) | 1, owned);
         }
         for (size_t index = 0; !result && index < rxCount; ++index) {
-            result = gpioReadByte(bus, &rx[index], index + 1 == rxCount);
+            result = gpioReadByte(bus, &rx[index], index + 1 == rxCount, owned);
         }
     }
-    if (started && result != -35) {
+    if (owned) {
         int stopped = gpioStop(bus);
-        if (!result) {
+        if (stopped) {
+            printf("NativeGeniI2c: GPIO stop=%d transfer=%d\n", stopped, result);
             result = stopped;
         }
     }
@@ -266,7 +306,14 @@ static int prepareGpio(NativeGeniI2c *bus)
     drive(bus, 0, false);
     result = releaseClock(bus);
     // Nine clock pulses release a slave left partway through an earlier byte.
-    for (unsigned pulse = 0; !result && !level(bus, 0) && pulse < 9; ++pulse) {
+    for (unsigned pulse = 0; !result && pulse < 9; ++pulse) {
+        const int sda = level(bus, 0);
+        if (sda < 0) {
+            return sda;
+        }
+        if (sda) {
+            break;
+        }
         drive(bus, 1, true);
         IODelay(5);
         result = releaseClock(bus);
@@ -299,6 +346,12 @@ static void clearStatus(NativeGeniI2c *bus)
 
 static bool stopCommand(NativeGeniI2c *bus, uint32_t control, uint32_t completed)
 {
+    // Cancellation and abort have distinct completion bits. Do not
+    // accept a latched result from a previous recovery.
+    write(bus, kMasterIrqClear, completed);
+    if (read(bus, kMasterIrq) & completed) {
+        return false;
+    }
     write(bus, kCommandControl, control);
     uint64_t deadline = nowUs() + 10000;
     do {
@@ -320,13 +373,16 @@ static bool recover(NativeGeniI2c *bus)
         stopped = stopCommand(bus, 2, kAbortDone);
     }
     if (stopped) {
-        unsigned words = read(bus, kRxFifoStatus) & 0x1ffffff;
+        unsigned words = read(bus, kRxFifoStatus) & kRxWords;
         for (unsigned index = 0; index < words && index < bus->rxDepth; ++index) {
             (void)read(bus, kRxFifo);
         }
         write(bus, kForceDefault, 1);
         clearStatus(bus);
-    } else {
+        stopped = words <= bus->rxDepth && !(read(bus, kStatus) & 1) &&
+            !(read(bus, kRxFifoStatus) & kRxWords) && !(read(bus, kTxFifoStatus) & kTxWords);
+    }
+    if (!stopped) {
         bus->offline = true;
     }
     return stopped;
@@ -336,7 +392,7 @@ static int message(NativeGeniI2c *bus, uint8_t address, const uint8_t *tx,
     uint8_t *rx, size_t count, bool keepBus)
 {
     if (bus->offline) {
-        return -6;
+        return -5;
     }
     clearStatus(bus);
     write(bus, rx ? kRxLength : kTxLength, (uint32_t)count);
@@ -348,27 +404,41 @@ static int message(NativeGeniI2c *bus, uint8_t address, const uint8_t *tx,
     do {
         uint32_t irq = read(bus, kMasterIrq);
         bus->lastIrq = irq;
-        if (irq & kErrors) {
-            result = (irq & kNack) ? -6 : ((irq & kArbitrationLost) ? -35 : -5);
+        if (irq & (kErrors | kCancelDone | kAbortDone)) {
+            if (irq & kArbitrationLost) {
+                result = -35;
+            } else if ((irq & kNack) && !(irq & (kOverrun | kIllegal | kBusProtocol |
+                                                kFifoErrors | kCancelDone | kAbortDone))) {
+                result = -6;
+            } else {
+                result = -5;
+            }
             break;
         }
         if (rx) {
             uint32_t status = read(bus, kRxFifoStatus);
-            unsigned available = status & 0x1ffffff;
-            unsigned lastBytes = (status >> 28) & 7;
-            if (available > bus->rxDepth) {
+            const unsigned available = status & kRxWords;
+            const unsigned lastBytes = (status & kRxLast) ? (status >> 28) & 7 : 0;
+            // A packed word holds up to four bytes. Treat impossible
+            // counts as a transfer fault before popping any FIFO entry.
+            if (available > bus->rxDepth || available > (count - completed + 3) / 4 ||
+                (available && lastBytes > 4)) {
+                printf("NativeGeniI2c: invalid RX words=%u tail=%u remaining=%lu\n",
+                    available, lastBytes, (unsigned long)(count - completed));
                 result = -5;
                 break;
             }
             for (unsigned index = 0; index < available; ++index) {
                 uint32_t word = read(bus, kRxFifo);
-                unsigned valid = (index + 1 == available && (status & (1u << 31)) && lastBytes) ? lastBytes : 4;
+                unsigned valid = (index + 1 == available && lastBytes) ? lastBytes : 4;
                 for (unsigned byte = 0; byte < valid && completed < count; ++byte) {
                     rx[completed++] = word >> (byte * 8);
                 }
             }
-        } else {
-            unsigned occupied = read(bus, kTxFifoStatus) & 0xfffffff;
+        } else if (!(irq & kDone)) {
+            // A completed write cannot consume additional FIFO words.
+            // A premature DONE must fail the length check below.
+            unsigned occupied = read(bus, kTxFifoStatus) & kTxWords;
             if (occupied > bus->txDepth) {
                 result = -5;
                 break;
@@ -400,6 +470,9 @@ static int message(NativeGeniI2c *bus, uint8_t address, const uint8_t *tx,
         printf("NativeGeniI2c: address=%02x %s bytes=%lu completed=%lu result=%d irq=%x status=%x recovered=%u\n",
             address, rx ? "read" : "write", (unsigned long)count, (unsigned long)completed,
             result, bus->lastIrq, bus->lastStatus, recovered);
+        if (!recovered) {
+            return -5;
+        }
     }
     return result;
 }
@@ -594,9 +667,20 @@ extern "C" int native_geni_i2c_write_read(NativeGeniI2c *bus, uint8_t address,
 
 extern "C" void native_geni_i2c_dump(NativeGeniI2c *bus)
 {
-    if (bus) {
-        printf("NativeGeniI2c: engine=%llx gpio=%u bus-hz=%u transactions=%u errors=%u irq=%x status=%x offline=%u\n",
-            bus->config.engine, bus->gpio, bus->gpio ? 100000 : bus->config.busHz, bus->transactions, bus->errors,
-            bus->lastIrq, bus->lastStatus, bus->offline);
+    if (!bus) {
+        return;
     }
+    // The USB thread must not wait behind a stretching peripheral or
+    // touch clock-gated registers. Only sample the cached counters.
+    if (!IOLockTryLock(bus->lock)) {
+        printf("NativeGeniI2c: engine=%llx busy\n", bus->config.engine);
+        return;
+    }
+    const uint32_t transactions = bus->transactions, errors = bus->errors;
+    const uint32_t irq = bus->lastIrq, status = bus->lastStatus;
+    const bool offline = bus->offline;
+    IOLockUnlock(bus->lock);
+    printf("NativeGeniI2c: engine=%llx gpio=%u bus-hz=%u transactions=%u errors=%u irq=%x status=%x offline=%u\n",
+        bus->config.engine, bus->gpio, bus->gpio ? 100000 : bus->config.busHz, transactions, errors,
+        irq, status, offline);
 }

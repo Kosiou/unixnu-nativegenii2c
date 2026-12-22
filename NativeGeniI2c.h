@@ -23,6 +23,7 @@ struct NativeGeniI2cConfig {
     void *gpioContext;
     int (*gpioPrepare)(void *context);
     void (*gpioDriveLow)(void *context, unsigned line, bool low);
+    // Only 0 and 1 are samples. Any other value reports an I/O error.
     int (*gpioRead)(void *context, unsigned line);
 };
 
@@ -39,6 +40,7 @@ int native_geni_i2c_write(struct NativeGeniI2c *bus, uint8_t address, const void
  */
 int native_geni_i2c_write_read(struct NativeGeniI2c *bus, uint8_t address,
     const void *tx, size_t txCount, void *rx, size_t rxCount);
+/* Thread context only. A busy bus produces a busy marker. No MMIO. */
 void native_geni_i2c_dump(struct NativeGeniI2c *bus);
 
 #ifdef __cplusplus
